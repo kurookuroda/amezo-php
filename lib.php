@@ -43,6 +43,9 @@ function config_schema(): array
         'HASH_ITERATIONS' => ['int',  100000, 1000, 5000000],
         'TRUSTED_PROXIES' => ['ips',  ['127.0.0.1', '::1'], 0, 16],
         'JUMP_ENABLED'    => ['bool', true, 0, 1],        // 投稿の URL を、署名つきの中継ページ (jump.cgi) 経由のリンクにする
+        'API_ENABLED'     => ['bool', true, 0, 1],        // 読み取り専用 JSON API (api.cgi)。false なら 404
+        'RSS_ENABLED'     => ['bool', true, 0, 1],        // 全体用 RSS (rss.xml / updates.xml) の生成
+        'RSS_INTERVAL'    => ['int',  300, 0, 86400],     // 全体用 RSS を作り直す最短間隔 (秒)。投稿時に判定する
     ];
 }
 
@@ -1139,4 +1142,272 @@ function regen_index(string $folder, int $page = 1, bool $reload = false, bool $
         fclose($lk);
     }
     return [$page_name, 'done'];
+}
+
+// =========================================================================
+// 読み取り専用 JSON API と全体用 RSS (Python 版 api.py / amezo.py の API・RSS 部)
+// 保存形式は変えない。非表示スレッド・秘密鍵・keys.txt・delpass.txt は出さない。
+// 鍵つきスレッドは題名とレス数だけ出し、本文は出さない。
+// =========================================================================
+
+const RSS_NEW_FILE     = 'rss.xml';
+const RSS_UPDATES_FILE = 'updates.xml';
+const RSS_MAX_ITEMS    = 50;
+const API_LIST_MAX     = 200;
+
+function plain_text(string $html_text): string
+{
+    $s = (string)preg_replace('/<br\s*\/?>/', "\n", $html_text);
+    $s = strip_tags($s);
+    return html_entity_decode($s, ENT_QUOTES, 'UTF-8');
+}
+
+/** 保存されたレス行を解析する。形が違えば null */
+function parse_res_line(string $line): ?array
+{
+    $re = '/<dl><dt>(\d+)(?:<font size=\+2[^>]*>.*?<\/font>)?投稿者：'
+        . '<font color=forestgreen><b>(.*?) <\/b><\/font>'
+        . '<font size=-1 class="meta" data-id="([^"]*)"(?: data-trip="([^"]*)")?>'
+        . '　投稿日：([^<]*?) ID:([^<]*?)<\/font><br><dd>(.*?) <\/dl>/';
+    if (!preg_match($re, $line, $m)) return null;
+    $name = trim(plain_text($m[2]));
+    $cap = str_ends_with($name, CAP_MARK);
+    if ($cap) $name = substr($name, 0, -strlen(CAP_MARK));
+    $trip = $m[4] ?? '';
+    $pos = strpos($name, TRIP_MARK);
+    if ($pos !== false) {
+        if ($trip === '') $trip = substr($name, $pos + strlen(TRIP_MARK));
+        $name = substr($name, 0, $pos);
+    }
+    $date_iso = null;
+    if (preg_match('/(\d{4})年(\d{2})月(\d{2})日\(.\)(\d{2})時(\d{2})分(\d{2})秒/', $m[5], $dm)) {
+        $date_iso = sprintf('%s-%s-%sT%s:%s:%s+09:00', $dm[1], $dm[2], $dm[3], $dm[4], $dm[5], $dm[6]);
+    }
+    $id = $m[6] !== '' ? $m[6] : $m[3];
+    return [
+        'num' => (int)$m[1],
+        'name' => $name,
+        'trip' => $trip !== '' ? $trip : null,
+        'cap' => $cap,
+        'id' => $id !== '' ? $id : null,
+        'date' => $m[5],
+        'date_iso' => $date_iso,
+        'body_html' => $m[7],
+        'body_text' => plain_text($m[7]),
+    ];
+}
+
+function boards_list(): array
+{
+    $boards = [];
+    foreach (@file('./blist.txt', FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        if ($line === '') continue;
+        $parts = explode(',', $line);
+        $folder = $parts[0];
+        if ($folder === '') continue;
+        $color = '';
+        if (isset($parts[1])) $color = rtrim(explode('!', $parts[1])[0], '*');
+        $title = $folder;
+        if (isset($parts[2])) {
+            $title = str_replace('#c#', ',', $parts[2]);
+            if (preg_match('/alt="([^"]*)"/', $title, $m)) $title = $m[1];
+            else $title = trim(plain_text($title));
+        }
+        if ($title === '') $title = $folder;
+        $boards[] = ['folder' => $folder, 'color' => $color, 'title' => $title];
+    }
+    return $boards;
+}
+
+function thread_summary(string $folder, string $file_name, ?int $mtime, bool $archived = false): array
+{
+    $res = substr($file_name, 0, -5);
+    if ($archived) $res = substr($res, 1);
+    $path = "./$folder/$file_name";
+    $title = trim(plain_text(read_thread_title($path)));
+    $count = null;
+    $last_num = null;
+    if (!$archived) {
+        $ex = thread_excerpt($path);
+        if ($ex !== null) {
+            $count = $ex[2] + 1;    // 先頭行の1番を含む
+            if ($ex[1] && preg_match('/<dt>(\d+)/', end($ex[1]), $m)) $last_num = (int)$m[1];
+        }
+    }
+    return [
+        'board' => $folder,
+        'thread' => $res,
+        'title' => $title,
+        'count' => $count,
+        'last_num' => $last_num,
+        'locked' => thread_is_locked($folder, $res),
+        'archived' => $archived,
+        'updated' => $mtime,
+        'url' => "/$folder/$file_name",
+    ];
+}
+
+function api_thread_list(string $folder, int $limit = 50, bool $include_archived = false): array
+{
+    $limit = max(1, min(API_LIST_MAX, $limit));
+    [$files, $old] = list_threads($folder, $include_archived);
+    $out = [];
+    foreach ($files as [$mt, $name]) {
+        if (count($out) >= $limit) break;
+        $out[] = thread_summary($folder, $name, (int)$mt, false);
+    }
+    if ($include_archived) {
+        sort($old);
+        foreach (array_reverse($old) as $name) {
+            if (count($out) >= $limit) break;
+            $out[] = thread_summary($folder, $name, null, true);
+        }
+    }
+    return $out;
+}
+
+/** [要約, レス, 状態] 状態: 'ok' / 'locked' / 'missing' */
+function api_thread_posts(string $folder, string $res, int $since = 0): array
+{
+    if (!ctype_digit($res)) return [null, null, 'missing'];
+    $live = "./$folder/$res.html";
+    $archived = "./$folder/o$res.html";
+    if (is_file($live)) {
+        $summary = thread_summary($folder, "$res.html", (int)@filemtime($live), false);
+        $path = $live;
+    } elseif (is_file($archived)) {
+        $summary = thread_summary($folder, "o$res.html", null, true);
+        $path = $archived;
+    } else {
+        return [null, null, 'missing'];
+    }
+    if ($summary['locked']) return [$summary, null, 'locked'];
+    $content = @file_get_contents($path);
+    if ($content === false) return [null, null, 'missing'];
+    $posts = [];
+    foreach (explode("\n", $content) as $line) {
+        if (str_starts_with($line, '<form')) break;
+        $p = parse_res_line($line);
+        if ($p !== null && $p['num'] > $since) $posts[] = $p;
+    }
+    if ($summary['count'] === null && $since === 0) $summary['count'] = count($posts);
+    if ($posts) $summary['last_num'] = end($posts)['num'];
+    return [$summary, $posts, 'ok'];
+}
+
+function xml_escape(string $s): string
+{
+    return strtr($s, ['&' => '&amp;', '<' => '&lt;', '>' => '&gt;', '"' => '&quot;', "'" => '&apos;']);
+}
+
+function rss_document(string $channel_title, string $channel_desc, array $items): string
+{
+    $ttl = RSS_INTERVAL > 0 ? max(1, intdiv(RSS_INTERVAL, 60)) : 5;
+    $out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>\n"
+        . '<title>' . xml_escape($channel_title) . "</title>\n"
+        . '<link>' . xml_escape(URLBASE) . "</link>\n"
+        . '<description>' . xml_escape($channel_desc) . "</description>\n"
+        . "<language>ja</language>\n<ttl>{$ttl}</ttl>\n";
+    foreach ($items as $it) {
+        $out .= '<item><title>' . xml_escape($it['title']) . '</title>'
+            . '<link>' . xml_escape($it['link']) . '</link>'
+            . '<guid isPermaLink="true">' . xml_escape($it['link']) . '</guid>'
+            . '<category>' . xml_escape($it['category']) . '</category>'
+            . '<pubDate>' . $it['pubdate'] . "</pubDate></item>\n";
+    }
+    return $out . "</channel></rss>\n";
+}
+
+function res_created_epoch(string $res): ?int
+{
+    if (strlen($res) !== 12 || !ctype_digit($res)) return null;
+    $dt = DateTimeImmutable::createFromFormat(
+        'Y-m-d H:i:s',
+        sprintf('20%s-%s-%s %s:%s:%s', substr($res, 0, 2), substr($res, 2, 2), substr($res, 4, 2),
+            substr($res, 6, 2), substr($res, 8, 2), substr($res, 10, 2)),
+        new DateTimeZone('Asia/Tokyo')
+    );
+    return $dt === false ? null : $dt->getTimestamp();
+}
+
+function write_atomic(string $path, string $data): bool
+{
+    $tmp = $path . '.tmp' . getmypid();
+    if (@file_put_contents($tmp, $data) === false) return false;
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+function refresh_feeds(): bool
+{
+    if (!RSS_ENABLED) return false;
+    $entries = [];
+    foreach (boards_list() as $board) {
+        [$files] = list_threads($board['folder'], false);
+        foreach ($files as [$mt, $name]) {
+            $entries[] = [thread_summary($board['folder'], $name, (int)$mt, false), $board['title']];
+        }
+    }
+    $base = str_ends_with(URLBASE, '/') ? URLBASE : URLBASE . '/';
+    $link_of = static fn(array $s): string => $base . ltrim($s['url'], '/');
+    $rfc822 = static fn(int $epoch): string => gmdate('D, d M Y H:i:s', $epoch) . ' GMT';
+
+    $by_created = $entries;
+    usort($by_created, static fn(array $a, array $b): int => $b[0]['thread'] <=> $a[0]['thread']);
+    $new_items = [];
+    foreach (array_slice($by_created, 0, RSS_MAX_ITEMS) as [$s, $board_title]) {
+        $epoch = res_created_epoch($s['thread']) ?? $s['updated'] ?? 0;
+        $new_items[] = ['title' => $s['title'], 'link' => $link_of($s),
+            'category' => $board_title, 'pubdate' => $rfc822($epoch)];
+    }
+
+    $by_updated = $entries;
+    usort($by_updated, static fn(array $a, array $b): int => ($b[0]['updated'] ?? 0) <=> ($a[0]['updated'] ?? 0));
+    $upd_items = [];
+    foreach (array_slice($by_updated, 0, RSS_MAX_ITEMS) as [$s, $board_title]) {
+        $title = $s['last_num'] !== null ? "【{$s['last_num']}番】{$s['title']}" : $s['title'];
+        $upd_items[] = ['title' => $title, 'link' => $link_of($s),
+            'category' => $board_title, 'pubdate' => $rfc822($s['updated'] ?? 0)];
+    }
+
+    $ok1 = write_atomic('./' . RSS_NEW_FILE, rss_document(
+        AMEZO . '｜全板の新着スレッド',
+        '全板の新着スレッドを作成順に最大' . RSS_MAX_ITEMS . '件配信します。', $new_items));
+    $ok2 = write_atomic('./' . RSS_UPDATES_FILE, rss_document(
+        AMEZO . '｜全板のスレ更新',
+        '全板でレスが付いたスレを更新順に最大' . RSS_MAX_ITEMS . '件配信します。', $upd_items));
+    return $ok1 && $ok2;
+}
+
+/** 投稿処理の中からだけ呼ぶ。外部から生成を起こす口は作らない */
+function maybe_refresh_feeds(): bool
+{
+    if (!RSS_ENABLED) return false;
+    $fresh = static function (): bool {
+        if (RSS_INTERVAL <= 0) return false;
+        clearstatcache(true, './' . RSS_NEW_FILE);
+        $mt = @filemtime('./' . RSS_NEW_FILE);
+        return $mt !== false && time() - $mt < RSS_INTERVAL;
+    };
+    if ($fresh()) return false;
+    $lk = @fopen('./.rss.lock', 'c');
+    if (!$lk) return false;
+    if (!flock($lk, LOCK_EX | LOCK_NB)) {
+        fclose($lk);
+        return false;
+    }
+    $done = false;
+    if (!$fresh()) {
+        try {
+            $done = refresh_feeds();
+        } catch (Throwable) {
+            $done = false;    // RSS の失敗で投稿を止めない
+        }
+    }
+    flock($lk, LOCK_UN);
+    fclose($lk);
+    return $done;
 }

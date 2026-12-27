@@ -19,7 +19,7 @@ if ($path === '' || $path[0] !== '/' || str_contains($path, '//') || str_contain
 }
 
 // ---- CGI 相当 (amezo.cgi / amezo.php など) ----------------------------------
-if (preg_match('~^/(amezo|dai|admin|jump)\.(?:cgi|php)$~', $path, $m)) {
+if (preg_match('~^/(amezo|dai|admin|jump|api)\.(?:cgi|php)$~', $path, $m)) {
     $f = __DIR__ . "/{$m[1]}.php";
     if (is_file($f)) {
         require $f;
@@ -31,7 +31,7 @@ if (preg_match('~^/(amezo|dai|admin|jump)\.(?:cgi|php)$~', $path, $m)) {
 }
 
 // ---- 静的ファイル (許可リスト) -------------------------------------------------
-if (in_array($path, ['/', '/index.html', '/style.css', '/hide.js', '/ad.html'], true)) {
+if (in_array($path, ['/', '/index.html', '/style.css', '/hide.js', '/ad.html', '/rss.xml', '/updates.xml'], true)) {
     return false;
 }
 

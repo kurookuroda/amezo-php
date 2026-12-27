@@ -10,6 +10,7 @@ Python 版 (`amezo.py` / `dai.py`) の PHP 移植。スレッドは今までど�
 | `amezo.php` | 投稿の受付 (`/amezo.cgi` もここに向く) |
 | `dai.php` | 板一覧 (`/dai.cgi` もここに向く) |
 | `jump.php` | 外部サイトへの中継ページ (`/jump.cgi` もここに向く)。署名つきの URL だけを表示する |
+| `api.php` | 読み取り専用 JSON API (`/api.cgi` もここに向く) と全体用 RSS (`rss.xml` / `updates.xml`)。鍵つきスレッドの本文は出さない |
 | `admin.php` | 管理画面 (`/admin.cgi` もここに向く): レス削除、スレッドの非表示・復元 |
 | `router.php` | `php -S` 用。許可リスト方式で静的ファイルを配る |
 | `hide.js` | ID / トリップの非表示 (ブラウザの localStorage だけで動く) |
@@ -75,7 +76,7 @@ webshell = 攻撃者が置いた(または書き込ませた) PHP を、あと�
 - 投稿の全フィールド (名前・メール・題名・本文) は、保存前にエスケープする。`<?php` `<?=` `<%` `<script language="php">` は文字になる (`.html` を PHP として処理する設定ミスがあっても実行されない)。
 
 **2. 置かれても実行させない・秘密を配らない (配信の入口: `router.php`)**
-- 実行するのは `/amezo` `/dai` `/admin` `/jump` の `.cgi` / `.php` だけ。静的ファイルは許可リスト (`index.html` `数字.html` `o数字.html` `kako.html` `style.css` `hide.js` `ad.html`) だけ。ほかは 404。
+- 実行するのは `/amezo` `/dai` `/admin` `/jump` `/api` の `.cgi` / `.php` だけ。静的ファイルは許可リスト (`index.html` `数字.html` `o数字.html` `kako.html` `style.css` `hide.js` `ad.html` `rss.xml` `updates.xml`) だけ。ほかは 404。
 - 板フォルダに `shell.php` `.phtml` `.php5` `.phar` `.htaccess` を置かれても 404。許可リストの `.html` に PHP のコードが入っていても、文字のまま返る (実行されない)。
 - **`//` で許可リストをすり抜けられる不具合を直した (旧 router)**: `parse_url('//delpass.txt')` は「ホスト名 delpass.txt」と読んでパスが null になり、router は `/` (許可リスト内) と判断して `return false` するのに、
   組み込みサーバーは生の `//delpass.txt` を実際のファイルとして開いていた。**アプリのフォルダ直下の全部のファイルが対象だった**: `delpass.txt`、`trip_secret.txt` `id_secret.txt` `key_secret.txt` `jump_secret.txt`、`cap.txt` `ng.txt` `blist.txt` などがそのまま読め、`.php` は実行もされた

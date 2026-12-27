@@ -221,5 +221,6 @@ function amezo_main(): void
     }
 
     [$index_name] = regen_index($folder, $page, $reload);
+    if ($page === 1 && !$reload) maybe_refresh_feeds();    // 全体用 RSS (間隔判定つき。失敗しても投稿は止めない)
     redirect($folder, $index_name);
 }

@@ -1,0 +1,538 @@
+# amezo-php API/RSS 移植パッチ
+# 前提: kurookuroda/amezo-php HEAD 645744c (2026-12-27確認)、リポジトリのルートで当てる
+# 使い方: git apply amezo-php-api-rss.patch
+# 内容: 読み取り専用JSON API (api.php) / 全体用RSS 2本 (rss.xml・updates.xml、各最大50件、板ごとは作らない) /
+#       投稿時にRSS_INTERVAL既定300秒の間隔判定で生成 / API_ENABLED・RSS_ENABLED・RSS_INTERVAL設定 /
+#       鍵つきスレッドの本文は403で出さない / router許可リスト追加 / テスト追加
+
+diff --git a/.gitignore b/.gitignore
+index 0663b5b..995603b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -10,3 +10,6 @@ keys.txt
+ *.lock
+ jump_secret.txt
+ config.ini
++rss.xml
++updates.xml
++.rss.lock
+diff --git a/README.md b/README.md
+index 49f4202..741dd40 100644
+--- a/README.md
++++ b/README.md
+@@ -10,6 +10,7 @@ Python 版 (`amezo.py` / `dai.py`) の PHP 移植。スレッドは今までど
+ | `amezo.php` | 投稿の受付 (`/amezo.cgi` もここに向く) |
+ | `dai.php` | 板一覧 (`/dai.cgi` もここに向く) |
+ | `jump.php` | 外部サイトへの中継ページ (`/jump.cgi` もここに向く)。署名つきの URL だけを表示する |
++| `api.php` | 読み取り専用 JSON API (`/api.cgi` もここに向く) と全体用 RSS (`rss.xml` / `updates.xml`)。鍵つきスレッドの本文は出さない |
+ | `admin.php` | 管理画面 (`/admin.cgi` もここに向く): レス削除、スレッドの非表示・復元 |
+ | `router.php` | `php -S` 用。許可リスト方式で静的ファイルを配る |
+ | `hide.js` | ID / トリップの非表示 (ブラウザの localStorage だけで動く) |
+@@ -75,7 +76,7 @@ webshell = 攻撃者が置いた(または書き込ませた) PHP を、あと
+ - 投稿の全フィールド (名前・メール・題名・本文) は、保存前にエスケープする。`<?php` `<?=` `<%` `<script language="php">` は文字になる (`.html` を PHP として処理する設定ミスがあっても実行されない)。
+ 
+ **2. 置かれても実行させない・秘密を配らない (配信の入口: `router.php`)**
+-- 実行するのは `/amezo` `/dai` `/admin` `/jump` の `.cgi` / `.php` だけ。静的ファイルは許可リスト (`index.html` `数字.html` `o数字.html` `kako.html` `style.css` `hide.js` `ad.html`) だけ。ほかは 404。
++- 実行するのは `/amezo` `/dai` `/admin` `/jump` `/api` の `.cgi` / `.php` だけ。静的ファイルは許可リスト (`index.html` `数字.html` `o数字.html` `kako.html` `style.css` `hide.js` `ad.html` `rss.xml` `updates.xml`) だけ。ほかは 404。
+ - 板フォルダに `shell.php` `.phtml` `.php5` `.phar` `.htaccess` を置かれても 404。許可リストの `.html` に PHP のコードが入っていても、文字のまま返る (実行されない)。
+ - **`//` で許可リストをすり抜けられる不具合を直した (旧 router)**: `parse_url('//delpass.txt')` は「ホスト名 delpass.txt」と読んでパスが null になり、router は `/` (許可リスト内) と判断して `return false` するのに、
+   組み込みサーバーは生の `//delpass.txt` を実際のファイルとして開いていた。**アプリのフォルダ直下の全部のファイルが対象だった**: `delpass.txt`、`trip_secret.txt` `id_secret.txt` `key_secret.txt` `jump_secret.txt`、`cap.txt` `ng.txt` `blist.txt` などがそのまま読め、`.php` は実行もされた
+diff --git a/amezo.php b/amezo.php
+index a1326b6..b1c7c88 100644
+--- a/amezo.php
++++ b/amezo.php
+@@ -221,5 +221,6 @@ function amezo_main(): void
+     }
+ 
+     [$index_name] = regen_index($folder, $page, $reload);
++    if ($page === 1 && !$reload) maybe_refresh_feeds();    // 全体用 RSS (間隔判定つき。失敗しても投稿は止めない)
+     redirect($folder, $index_name);
+ }
+diff --git a/api.php b/api.php
+new file mode 100644
+index 0000000..0f10f8e
+--- /dev/null
++++ b/api.php
+@@ -0,0 +1,84 @@
++<?php
++declare(strict_types=1);
++//
++// api.php - 読み取り専用 JSON API (Python 版 api.py)
++//
++//   GET /api.cgi?boards
++//   GET /api.cgi?board=main[&limit=50][&archived=1]
++//   GET /api.cgi?board=main&thread=261220204922[&since=50]
++//
++// 保存形式は変えない。非表示スレッド・秘密鍵・keys.txt・delpass.txt は出さない。
++// 鍵つきスレッドは題名とレス数だけ出し、本文は出さない (403)。
++//
++require __DIR__ . '/lib.php';
++
++function api_json(int $status, array $payload, ?string $etag = null): never
++{
++    http_response_code($status);
++    header('Content-Type: application/json; charset=UTF-8');
++    header('Cache-Control: no-cache');
++    header('X-Content-Type-Options: nosniff');
++    if ($etag !== null) header('ETag: "' . $etag . '"');
++    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
++    exit;
++}
++
++function api_fail(int $status, string $message): never
++{
++    api_json($status, ['ok' => false, 'error' => $message]);
++}
++
++function api_respond(array $payload): never
++{
++    $etag = substr(hash('sha256', (string)json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)), 0, 32);
++    $inm = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''), '"');
++    if ($inm === $etag) {
++        http_response_code(304);
++        header('ETag: "' . $etag . '"');
++        header('Cache-Control: no-cache');
++        exit;
++    }
++    api_json(200, $payload, $etag);
++}
++
++if (!API_ENABLED) api_fail(404, 'API は無効です');
++$method = (string)($_SERVER['REQUEST_METHOD'] ?? 'GET');
++if ($method !== 'GET' && $method !== 'HEAD') api_fail(405, '読み取り専用です');
++
++if (isset($_GET['boards'])) {
++    $boards = boards_list();
++    foreach ($boards as &$b) {
++        [$files] = list_threads($b['folder'], false);
++        $b['threads'] = count($files);
++    }
++    unset($b);
++    api_respond(['ok' => true, 'boards' => $boards]);
++}
++
++$board = $_GET['board'] ?? '';
++if (!is_string($board) || $board === '' || str_contains($board, '/') || str_contains($board, '..') || !is_board($board)) {
++    api_fail(400, '板名が不正です');
++}
++
++if (!isset($_GET['thread'])) {
++    $limit = 50;
++    if (isset($_GET['limit'])) {
++        if (!is_string($_GET['limit']) || !preg_match('/^-?\d+$/', $_GET['limit'])) api_fail(400, 'limit が不正です');
++        $limit = (int)$_GET['limit'];
++    }
++    $archived = ($_GET['archived'] ?? '') === '1' || ($_GET['archived'] ?? '') === 'true';
++    api_respond(['ok' => true, 'board' => $board, 'threads' => api_thread_list($board, $limit, $archived)]);
++}
++
++$since = 0;
++if (isset($_GET['since'])) {
++    if (!is_string($_GET['since']) || !preg_match('/^\d+$/', $_GET['since'])) api_fail(400, 'since が不正です');
++    $since = (int)$_GET['since'];
++}
++$thread = $_GET['thread'];
++[$summary, $posts, $state] = api_thread_posts($board, is_string($thread) ? $thread : '', $since);
++if ($state === 'missing') api_fail(404, 'スレッドがありません');
++if ($state === 'locked') {
++    api_json(403, ['ok' => false, 'error' => '鍵つきスレッドの本文は API では出しません', 'thread' => $summary]);
++}
++api_respond(['ok' => true, 'thread' => $summary, 'posts' => $posts]);
+diff --git a/config.sample.ini b/config.sample.ini
+index 987c49a..cf8c7fd 100644
+--- a/config.sample.ini
++++ b/config.sample.ini
+@@ -35,3 +35,10 @@
+ 
+ ; パスワードハッシュの反復回数 (新しく作るハッシュにだけ効く。既存のハッシュは、保存された回数で検証する)
+ ;HASH_ITERATIONS = 100000
++
++; 読み取り専用 JSON API (api.cgi)。false なら 404
++;API_ENABLED = true
++; 全体用 RSS (rss.xml / updates.xml) の生成。false なら作らない
++;RSS_ENABLED = true
++; 全体用 RSS を作り直す最短間隔 (秒、0〜86400)。投稿時に判定する
++;RSS_INTERVAL = 300
+diff --git a/lib.php b/lib.php
+index 38a1d27..2aa4d91 100644
+--- a/lib.php
++++ b/lib.php
+@@ -43,6 +43,9 @@ function config_schema(): array
+         'HASH_ITERATIONS' => ['int',  100000, 1000, 5000000],
+         'TRUSTED_PROXIES' => ['ips',  ['127.0.0.1', '::1'], 0, 16],
+         'JUMP_ENABLED'    => ['bool', true, 0, 1],        // 投稿の URL を、署名つきの中継ページ (jump.cgi) 経由のリンクにする
++        'API_ENABLED'     => ['bool', true, 0, 1],        // 読み取り専用 JSON API (api.cgi)。false なら 404
++        'RSS_ENABLED'     => ['bool', true, 0, 1],        // 全体用 RSS (rss.xml / updates.xml) の生成
++        'RSS_INTERVAL'    => ['int',  300, 0, 86400],     // 全体用 RSS を作り直す最短間隔 (秒)。投稿時に判定する
+     ];
+ }
+ 
+@@ -1140,3 +1143,271 @@ function regen_index(string $folder, int $page = 1, bool $reload = false, bool $
+     }
+     return [$page_name, 'done'];
+ }
++
++// =========================================================================
++// 読み取り専用 JSON API と全体用 RSS (Python 版 api.py / amezo.py の API・RSS 部)
++// 保存形式は変えない。非表示スレッド・秘密鍵・keys.txt・delpass.txt は出さない。
++// 鍵つきスレッドは題名とレス数だけ出し、本文は出さない。
++// =========================================================================
++
++const RSS_NEW_FILE     = 'rss.xml';
++const RSS_UPDATES_FILE = 'updates.xml';
++const RSS_MAX_ITEMS    = 50;
++const API_LIST_MAX     = 200;
++
++function plain_text(string $html_text): string
++{
++    $s = (string)preg_replace('/<br\s*\/?>/', "\n", $html_text);
++    $s = strip_tags($s);
++    return html_entity_decode($s, ENT_QUOTES, 'UTF-8');
++}
++
++/** 保存されたレス行を解析する。形が違えば null */
++function parse_res_line(string $line): ?array
++{
++    $re = '/<dl><dt>(\d+)(?:<font size=\+2[^>]*>.*?<\/font>)?投稿者：'
++        . '<font color=forestgreen><b>(.*?) <\/b><\/font>'
++        . '<font size=-1 class="meta" data-id="([^"]*)"(?: data-trip="([^"]*)")?>'
++        . '　投稿日：([^<]*?) ID:([^<]*?)<\/font><br><dd>(.*?) <\/dl>/';
++    if (!preg_match($re, $line, $m)) return null;
++    $name = trim(plain_text($m[2]));
++    $cap = str_ends_with($name, CAP_MARK);
++    if ($cap) $name = substr($name, 0, -strlen(CAP_MARK));
++    $trip = $m[4] ?? '';
++    $pos = strpos($name, TRIP_MARK);
++    if ($pos !== false) {
++        if ($trip === '') $trip = substr($name, $pos + strlen(TRIP_MARK));
++        $name = substr($name, 0, $pos);
++    }
++    $date_iso = null;
++    if (preg_match('/(\d{4})年(\d{2})月(\d{2})日\(.\)(\d{2})時(\d{2})分(\d{2})秒/', $m[5], $dm)) {
++        $date_iso = sprintf('%s-%s-%sT%s:%s:%s+09:00', $dm[1], $dm[2], $dm[3], $dm[4], $dm[5], $dm[6]);
++    }
++    $id = $m[6] !== '' ? $m[6] : $m[3];
++    return [
++        'num' => (int)$m[1],
++        'name' => $name,
++        'trip' => $trip !== '' ? $trip : null,
++        'cap' => $cap,
++        'id' => $id !== '' ? $id : null,
++        'date' => $m[5],
++        'date_iso' => $date_iso,
++        'body_html' => $m[7],
++        'body_text' => plain_text($m[7]),
++    ];
++}
++
++function boards_list(): array
++{
++    $boards = [];
++    foreach (@file('./blist.txt', FILE_IGNORE_NEW_LINES) ?: [] as $line) {
++        if ($line === '') continue;
++        $parts = explode(',', $line);
++        $folder = $parts[0];
++        if ($folder === '') continue;
++        $color = '';
++        if (isset($parts[1])) $color = rtrim(explode('!', $parts[1])[0], '*');
++        $title = $folder;
++        if (isset($parts[2])) {
++            $title = str_replace('#c#', ',', $parts[2]);
++            if (preg_match('/alt="([^"]*)"/', $title, $m)) $title = $m[1];
++            else $title = trim(plain_text($title));
++        }
++        if ($title === '') $title = $folder;
++        $boards[] = ['folder' => $folder, 'color' => $color, 'title' => $title];
++    }
++    return $boards;
++}
++
++function thread_summary(string $folder, string $file_name, ?int $mtime, bool $archived = false): array
++{
++    $res = substr($file_name, 0, -5);
++    if ($archived) $res = substr($res, 1);
++    $path = "./$folder/$file_name";
++    $title = trim(plain_text(read_thread_title($path)));
++    $count = null;
++    $last_num = null;
++    if (!$archived) {
++        $ex = thread_excerpt($path);
++        if ($ex !== null) {
++            $count = $ex[2] + 1;    // 先頭行の1番を含む
++            if ($ex[1] && preg_match('/<dt>(\d+)/', end($ex[1]), $m)) $last_num = (int)$m[1];
++        }
++    }
++    return [
++        'board' => $folder,
++        'thread' => $res,
++        'title' => $title,
++        'count' => $count,
++        'last_num' => $last_num,
++        'locked' => thread_is_locked($folder, $res),
++        'archived' => $archived,
++        'updated' => $mtime,
++        'url' => "/$folder/$file_name",
++    ];
++}
++
++function api_thread_list(string $folder, int $limit = 50, bool $include_archived = false): array
++{
++    $limit = max(1, min(API_LIST_MAX, $limit));
++    [$files, $old] = list_threads($folder, $include_archived);
++    $out = [];
++    foreach ($files as [$mt, $name]) {
++        if (count($out) >= $limit) break;
++        $out[] = thread_summary($folder, $name, (int)$mt, false);
++    }
++    if ($include_archived) {
++        sort($old);
++        foreach (array_reverse($old) as $name) {
++            if (count($out) >= $limit) break;
++            $out[] = thread_summary($folder, $name, null, true);
++        }
++    }
++    return $out;
++}
++
++/** [要約, レス, 状態] 状態: 'ok' / 'locked' / 'missing' */
++function api_thread_posts(string $folder, string $res, int $since = 0): array
++{
++    if (!ctype_digit($res)) return [null, null, 'missing'];
++    $live = "./$folder/$res.html";
++    $archived = "./$folder/o$res.html";
++    if (is_file($live)) {
++        $summary = thread_summary($folder, "$res.html", (int)@filemtime($live), false);
++        $path = $live;
++    } elseif (is_file($archived)) {
++        $summary = thread_summary($folder, "o$res.html", null, true);
++        $path = $archived;
++    } else {
++        return [null, null, 'missing'];
++    }
++    if ($summary['locked']) return [$summary, null, 'locked'];
++    $content = @file_get_contents($path);
++    if ($content === false) return [null, null, 'missing'];
++    $posts = [];
++    foreach (explode("\n", $content) as $line) {
++        if (str_starts_with($line, '<form')) break;
++        $p = parse_res_line($line);
++        if ($p !== null && $p['num'] > $since) $posts[] = $p;
++    }
++    if ($summary['count'] === null && $since === 0) $summary['count'] = count($posts);
++    if ($posts) $summary['last_num'] = end($posts)['num'];
++    return [$summary, $posts, 'ok'];
++}
++
++function xml_escape(string $s): string
++{
++    return strtr($s, ['&' => '&amp;', '<' => '&lt;', '>' => '&gt;', '"' => '&quot;', "'" => '&apos;']);
++}
++
++function rss_document(string $channel_title, string $channel_desc, array $items): string
++{
++    $ttl = RSS_INTERVAL > 0 ? max(1, intdiv(RSS_INTERVAL, 60)) : 5;
++    $out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>\n"
++        . '<title>' . xml_escape($channel_title) . "</title>\n"
++        . '<link>' . xml_escape(URLBASE) . "</link>\n"
++        . '<description>' . xml_escape($channel_desc) . "</description>\n"
++        . "<language>ja</language>\n<ttl>{$ttl}</ttl>\n";
++    foreach ($items as $it) {
++        $out .= '<item><title>' . xml_escape($it['title']) . '</title>'
++            . '<link>' . xml_escape($it['link']) . '</link>'
++            . '<guid isPermaLink="true">' . xml_escape($it['link']) . '</guid>'
++            . '<category>' . xml_escape($it['category']) . '</category>'
++            . '<pubDate>' . $it['pubdate'] . "</pubDate></item>\n";
++    }
++    return $out . "</channel></rss>\n";
++}
++
++function res_created_epoch(string $res): ?int
++{
++    if (strlen($res) !== 12 || !ctype_digit($res)) return null;
++    $dt = DateTimeImmutable::createFromFormat(
++        'Y-m-d H:i:s',
++        sprintf('20%s-%s-%s %s:%s:%s', substr($res, 0, 2), substr($res, 2, 2), substr($res, 4, 2),
++            substr($res, 6, 2), substr($res, 8, 2), substr($res, 10, 2)),
++        new DateTimeZone('Asia/Tokyo')
++    );
++    return $dt === false ? null : $dt->getTimestamp();
++}
++
++function write_atomic(string $path, string $data): bool
++{
++    $tmp = $path . '.tmp' . getmypid();
++    if (@file_put_contents($tmp, $data) === false) return false;
++    if (!@rename($tmp, $path)) {
++        @unlink($tmp);
++        return false;
++    }
++    return true;
++}
++
++function refresh_feeds(): bool
++{
++    if (!RSS_ENABLED) return false;
++    $entries = [];
++    foreach (boards_list() as $board) {
++        [$files] = list_threads($board['folder'], false);
++        foreach ($files as [$mt, $name]) {
++            $entries[] = [thread_summary($board['folder'], $name, (int)$mt, false), $board['title']];
++        }
++    }
++    $base = str_ends_with(URLBASE, '/') ? URLBASE : URLBASE . '/';
++    $link_of = static fn(array $s): string => $base . ltrim($s['url'], '/');
++    $rfc822 = static fn(int $epoch): string => gmdate('D, d M Y H:i:s', $epoch) . ' GMT';
++
++    $by_created = $entries;
++    usort($by_created, static fn(array $a, array $b): int => $b[0]['thread'] <=> $a[0]['thread']);
++    $new_items = [];
++    foreach (array_slice($by_created, 0, RSS_MAX_ITEMS) as [$s, $board_title]) {
++        $epoch = res_created_epoch($s['thread']) ?? $s['updated'] ?? 0;
++        $new_items[] = ['title' => $s['title'], 'link' => $link_of($s),
++            'category' => $board_title, 'pubdate' => $rfc822($epoch)];
++    }
++
++    $by_updated = $entries;
++    usort($by_updated, static fn(array $a, array $b): int => ($b[0]['updated'] ?? 0) <=> ($a[0]['updated'] ?? 0));
++    $upd_items = [];
++    foreach (array_slice($by_updated, 0, RSS_MAX_ITEMS) as [$s, $board_title]) {
++        $title = $s['last_num'] !== null ? "【{$s['last_num']}番】{$s['title']}" : $s['title'];
++        $upd_items[] = ['title' => $title, 'link' => $link_of($s),
++            'category' => $board_title, 'pubdate' => $rfc822($s['updated'] ?? 0)];
++    }
++
++    $ok1 = write_atomic('./' . RSS_NEW_FILE, rss_document(
++        AMEZO . '｜全板の新着スレッド',
++        '全板の新着スレッドを作成順に最大' . RSS_MAX_ITEMS . '件配信します。', $new_items));
++    $ok2 = write_atomic('./' . RSS_UPDATES_FILE, rss_document(
++        AMEZO . '｜全板のスレ更新',
++        '全板でレスが付いたスレを更新順に最大' . RSS_MAX_ITEMS . '件配信します。', $upd_items));
++    return $ok1 && $ok2;
++}
++
++/** 投稿処理の中からだけ呼ぶ。外部から生成を起こす口は作らない */
++function maybe_refresh_feeds(): bool
++{
++    if (!RSS_ENABLED) return false;
++    $fresh = static function (): bool {
++        if (RSS_INTERVAL <= 0) return false;
++        clearstatcache(true, './' . RSS_NEW_FILE);
++        $mt = @filemtime('./' . RSS_NEW_FILE);
++        return $mt !== false && time() - $mt < RSS_INTERVAL;
++    };
++    if ($fresh()) return false;
++    $lk = @fopen('./.rss.lock', 'c');
++    if (!$lk) return false;
++    if (!flock($lk, LOCK_EX | LOCK_NB)) {
++        fclose($lk);
++        return false;
++    }
++    $done = false;
++    if (!$fresh()) {
++        try {
++            $done = refresh_feeds();
++        } catch (Throwable) {
++            $done = false;    // RSS の失敗で投稿を止めない
++        }
++    }
++    flock($lk, LOCK_UN);
++    fclose($lk);
++    return $done;
++}
+diff --git a/router.php b/router.php
+index 8777415..c55380f 100644
+--- a/router.php
++++ b/router.php
+@@ -19,7 +19,7 @@ if ($path === '' || $path[0] !== '/' || str_contains($path, '//') || str_contain
+ }
+ 
+ // ---- CGI 相当 (amezo.cgi / amezo.php など) ----------------------------------
+-if (preg_match('~^/(amezo|dai|admin|jump)\.(?:cgi|php)$~', $path, $m)) {
++if (preg_match('~^/(amezo|dai|admin|jump|api)\.(?:cgi|php)$~', $path, $m)) {
+     $f = __DIR__ . "/{$m[1]}.php";
+     if (is_file($f)) {
+         require $f;
+@@ -31,7 +31,7 @@ if (preg_match('~^/(amezo|dai|admin|jump)\.(?:cgi|php)$~', $path, $m)) {
+ }
+ 
+ // ---- 静的ファイル (許可リスト) -------------------------------------------------
+-if (in_array($path, ['/', '/index.html', '/style.css', '/hide.js', '/ad.html'], true)) {
++if (in_array($path, ['/', '/index.html', '/style.css', '/hide.js', '/ad.html', '/rss.xml', '/updates.xml'], true)) {
+     return false;
+ }
+ 
+diff --git a/tests/api_test.py b/tests/api_test.py
+new file mode 100644
+index 0000000..64ce2bc
+--- /dev/null
++++ b/tests/api_test.py
+@@ -0,0 +1,69 @@
++# -*- coding: utf-8 -*-
++# PHP版 API/RSS 結合テスト: 一時フォルダで php -S を立て、投稿→API→RSSを確認する。
++# 実行: python3 tests/api_test.py (php が PATH に必要)
++import json, os, re, shutil, socket, subprocess, sys, tempfile, time
++import urllib.error, urllib.parse, urllib.request
++import xml.etree.ElementTree as ET
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++d = tempfile.mkdtemp(prefix='amezo_php_api_')
++shutil.copytree(ROOT, d, dirs_exist_ok=True,
++                ignore=shutil.ignore_patterns('.git', 'tests', '__pycache__', '*.patch'))
++open(os.path.join(d, 'config.ini'), 'w').write('POST_INTERVAL = 0\nGLOBAL_WINDOW = 0\nRSS_INTERVAL = 0\n')
++for b in ('main', 'zatsu', 'test'):
++    os.makedirs(os.path.join(d, b), exist_ok=True)
++with socket.socket() as s:
++    s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
++BASE = f'http://127.0.0.1:{port}'
++srv = subprocess.Popen(['php', '-S', f'127.0.0.1:{port}', 'router.php'], cwd=d,
++                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++def req(path, data=None, headers=None):
++    rq = urllib.request.Request(BASE + path, data=data, headers=headers or {})
++    try:
++        with urllib.request.urlopen(rq, timeout=15) as r:
++            return r.status, dict(r.headers), r.read()
++    except urllib.error.HTTPError as e:
++        return e.code, dict(e.headers), e.read()
++def post(f):
++    return req('/amezo.cgi', data=urllib.parse.urlencode(f).encode())
++ng = 0
++def chk(name, cond, extra=''):
++    global ng
++    print(('OK ' if cond else 'NG ') + name, '' if cond else extra)
++    if not cond: ng += 1
++try:
++    for _ in range(60):
++        try:
++            if req('/style.css')[0] == 200: break
++        except Exception:
++            pass
++        time.sleep(0.5)
++    st, hd, body = post({'folder': 'main', 'name': '名無し#tripPW', 'subj': 'APIテスト<題名>', 'comm': '本文1 https://example.com/'})
++    chk('投稿', st in (200, 303), str(st))
++    files = [f for f in os.listdir(os.path.join(d, 'main')) if re.fullmatch(r'\d+\.html', f)]
++    res = files[0][:-5]
++    st, hd, body = post({'folder': 'main', 'res': res, 'name': '返信者', 'comm': '本文2'})
++    chk('返信', st in (200, 303), str(st))
++    st, hd, body = req('/api.cgi?boards'); data = json.loads(body)
++    chk('boards', st == 200 and [b['folder'] for b in data['boards']] == ['main', 'zatsu', 'test'] and data['boards'][0]['threads'] == 1, body[:200])
++    st, hd, body = req('/api.cgi?board=main'); data = json.loads(body); t = data['threads'][0]
++    chk('一覧', t['thread'] == res and t['title'] == 'APIテスト<題名>' and t['count'] == 2 and t['last_num'] == 2, body[:300])
++    etag = hd.get('Etag', hd.get('ETag', '')).strip('"')
++    st2, _, _ = req('/api.cgi?board=main', headers={'If-None-Match': f'"{etag}"'})
++    chk('ETag 304', bool(etag) and st2 == 304, str(st2))
++    st, hd, body = req(f'/api.cgi?board=main&thread={res}'); posts = json.loads(body)['posts']
++    chk('全レス', [p['num'] for p in posts] == [1, 2] and posts[0]['name'] == '名無し' and posts[0]['trip'] and 'jump.cgi?' in posts[0]['body_html'], body[:300])
++    st, hd, body = req(f'/api.cgi?board=main&thread={res}&since=1')
++    chk('since', [p['num'] for p in json.loads(body)['posts']] == [2])
++    open(os.path.join(d, 'main', res + '.lock'), 'w').close()
++    st, hd, body = req(f'/api.cgi?board=main&thread={res}'); data = json.loads(body)
++    chk('鍵つき403', st == 403 and data['thread']['locked'] and 'posts' not in data, body[:200])
++    st, hd, body = req('/rss.xml'); items = ET.fromstring(body).findall('./channel/item')
++    chk('rss.xml', st == 200 and len(items) == 1 and items[0].findtext('title') == 'APIテスト<題名>' and items[0].findtext('category') == '広場', body[:200])
++    st, hd, body = req('/updates.xml'); items = ET.fromstring(body).findall('./channel/item')
++    chk('updates.xml', st == 200 and items[0].findtext('title') == '【2番】APIテスト<題名>', body[:200])
++    for path in ('/jump_secret.txt', '/main/keys.txt', '/config.ini', '/lib.php'):
++        st, _, _ = req(path); chk(f'配信しない {path}', st in (400, 404), str(st))
++finally:
++    srv.terminate()
++    shutil.rmtree(d, ignore_errors=True)
++print('NG', ng); sys.exit(1 if ng else 0)

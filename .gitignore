@@ -10,3 +10,6 @@ keys.txt
 *.lock
 jump_secret.txt
 config.ini
+rss.xml
+updates.xml
+.rss.lock
